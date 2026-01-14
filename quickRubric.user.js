@@ -3,7 +3,7 @@
 // @namespace    http://tampermonkey.net/
 // @version      0.1.0
 // @description  自动选择第一项 + 滑块拉到最大 + 提交 + 下一位教师
-// @match        https://YOUR-DOMAIN-HERE/*
+// @match        https://jpv2-2.mycospxk.com/*
 // @run-at       document-idle
 // @grant        none
 // ==/UserScript==
