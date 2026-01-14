@@ -1,9 +1,11 @@
 // ==UserScript==
 // @name         QuickRubric Auto Runner
 // @namespace    http://tampermonkey.net/
-// @version      0.1.0
-// @description  自动选择第一项 + 滑块拉到最大 + 提交 + 下一位教师
-// @match        https://jpv2-2.mycospxk.com/*
+// @version      0.2.0
+// @description  自动选择第一项 + 滑块拉到最大 + 提交 + 下一位教师 + 可开始/暂停
+// @match        https://jpv2-2.mycospxk.com/wx/ver3.36.0/index.html*
+// @updateURL    https://raw.githubusercontent.com/ZJHSteven/QuickRubric/main/quickRubric.user.js
+// @downloadURL  https://raw.githubusercontent.com/ZJHSteven/QuickRubric/main/quickRubric.user.js
 // @run-at       document-idle
 // @grant        none
 // ==/UserScript==
@@ -31,6 +33,14 @@
         afterNextWaitMs: 800, // 点击“下一位教师”后等待的时间，避免新页面未加载完成。
         waitNextTimeoutMs: 12000, // 等待“下一位教师”出现的最大超时时间。
         sliderFallbackMax: 30, // 如果无法读取最大值，默认拉到 30。
+        storageKey: 'quickrubric_auto_enabled', // 自动执行开关的本地存储键，便于刷新后保持状态。
+        defaultEnabled: false, // 默认是否自动执行，首次运行建议为 false，避免误触发。
+        ui: { // 控制面板的元素 ID 集合，便于查找与复用。
+            panelId: 'quickrubric-control-panel', // 面板容器的 id。
+            toggleId: 'quickrubric-toggle-button', // 开始/暂停按钮的 id。
+            runOnceId: 'quickrubric-run-once-button', // 单次执行按钮的 id。
+            statusId: 'quickrubric-status-text', // 状态文本的 id。
+        }, // UI 配置结束。
         selectors: { // 关键元素的选择器集合。
             radioGroup: '.ant-radio-group', // 单个题目的选项容器（Ant Design 组件）。
             sliderHandle: '.ant-slider-handle[role="slider"]', // 滑块手柄，用于读取最大值。
@@ -45,6 +55,13 @@
     const STATE = { // 运行时状态集中管理。
         isBusy: false, // 防止并发执行导致重复点击。
         lastRunAt: 0, // 记录最近一次执行时间，便于日志或节流判断。
+        enabled: false, // 当前是否允许自动执行，由 UI 开关控制。
+        ui: { // 控制面板的 DOM 引用，避免重复查询。
+            panel: null, // 面板容器引用。
+            toggleButton: null, // 开始/暂停按钮引用。
+            runOnceButton: null, // 单次执行按钮引用。
+            statusText: null, // 状态文本引用。
+        }, // UI 引用结束。
     }; // 状态对象结束。
 
     function logInfo(message) { // 统一信息日志接口，主流程只调用这个方法。
@@ -78,6 +95,118 @@
             setTimeout(resolve, ms); // 到时间后触发 resolve。
         }); // Promise 构造结束。
     } // sleep 结束。
+
+    function loadEnabledState() { // 读取本地存储的自动执行状态。
+        const rawValue = localStorage.getItem(CONFIG.storageKey); // 从 localStorage 读取保存值。
+        if (rawValue === null) { // 若没有存储值，说明是首次运行。
+            return CONFIG.defaultEnabled; // 返回默认值，避免误触发。
+        } // 首次运行分支结束。
+        return rawValue === 'true'; // 将字符串转换为布尔值。
+    } // loadEnabledState 结束。
+
+    function saveEnabledState(value) { // 保存自动执行状态到本地存储。
+        localStorage.setItem(CONFIG.storageKey, String(value)); // 保存为字符串，便于读取。
+    } // saveEnabledState 结束。
+
+    function updateControlPanelStatus() { // 刷新控制面板的状态显示与按钮文案。
+        if (!STATE.ui.statusText || !STATE.ui.toggleButton) { // 若 UI 未就绪则直接返回。
+            return; // 避免空引用导致报错。
+        } // UI 未就绪分支结束。
+        const statusLabel = STATE.enabled ? '运行中' : '已暂停'; // 根据状态生成中文状态文本。
+        STATE.ui.statusText.textContent = `状态：${statusLabel}`; // 更新面板上的状态文案。
+        STATE.ui.toggleButton.textContent = STATE.enabled ? '暂停' : '开始'; // 更新按钮文案。
+        STATE.ui.toggleButton.style.backgroundColor = STATE.enabled ? '#d9534f' : '#5cb85c'; // 按状态调整按钮颜色。
+    } // updateControlPanelStatus 结束。
+
+    function setEnabled(value, source) { // 统一设置自动执行状态并记录来源。
+        STATE.enabled = Boolean(value); // 规范化为布尔值并写入状态。
+        saveEnabledState(STATE.enabled); // 持久化保存，刷新后仍可保持状态。
+        updateControlPanelStatus(); // 刷新 UI 状态文案。
+        logInfo(`自动执行已${STATE.enabled ? '开启' : '暂停'}（来源：${source}）`); // 输出提示日志。
+    } // setEnabled 结束。
+
+    function ensureControlPanel() { // 创建或复用控制面板，提供开始/暂停按钮。
+        const existingPanel = document.getElementById(CONFIG.ui.panelId); // 尝试复用已存在的面板。
+        if (existingPanel) { // 若面板已存在，直接复用引用即可。
+            STATE.ui.panel = existingPanel; // 记录面板引用。
+            STATE.ui.toggleButton = document.getElementById(CONFIG.ui.toggleId); // 记录按钮引用。
+            STATE.ui.runOnceButton = document.getElementById(CONFIG.ui.runOnceId); // 记录单次按钮引用。
+            STATE.ui.statusText = document.getElementById(CONFIG.ui.statusId); // 记录状态文本引用。
+            updateControlPanelStatus(); // 确保 UI 状态同步。
+            return; // 复用完成后提前结束。
+        } // 复用面板分支结束。
+
+        const panel = document.createElement('div'); // 创建面板容器。
+        panel.id = CONFIG.ui.panelId; // 设置面板 id，便于后续查找。
+        panel.style.position = 'fixed'; // 固定定位，确保可见。
+        panel.style.top = '90px'; // 顶部偏移，避免遮挡页面导航。
+        panel.style.right = '20px'; // 右侧偏移，悬浮在页面右上角。
+        panel.style.zIndex = '99999'; // 提升层级，避免被页面遮挡。
+        panel.style.background = '#ffffff'; // 背景设置为白色，便于阅读。
+        panel.style.border = '1px solid #e0e0e0'; // 轻量边框，区分页面内容。
+        panel.style.borderRadius = '10px'; // 圆角让面板更友好。
+        panel.style.padding = '12px'; // 内边距让布局更舒适。
+        panel.style.boxShadow = '0 8px 20px rgba(0, 0, 0, 0.12)'; // 阴影增强层次感。
+        panel.style.fontSize = '12px'; // 使用较小字号，避免过度遮挡。
+        panel.style.color = '#333333'; // 设置文字颜色。
+        panel.style.minWidth = '140px'; // 面板最小宽度，保证按钮有空间。
+
+        const title = document.createElement('div'); // 创建标题元素。
+        title.textContent = 'QuickRubric 自动化'; // 设置标题文本。
+        title.style.fontWeight = 'bold'; // 标题加粗便于识别。
+        title.style.marginBottom = '8px'; // 标题与内容之间留间距。
+        panel.appendChild(title); // 将标题加入面板。
+
+        const statusText = document.createElement('div'); // 创建状态文本元素。
+        statusText.id = CONFIG.ui.statusId; // 设置状态文本 id。
+        statusText.style.marginBottom = '8px'; // 状态文本与按钮之间留间距。
+        panel.appendChild(statusText); // 将状态文本加入面板。
+
+        const buttonRow = document.createElement('div'); // 创建按钮容器。
+        buttonRow.style.display = 'flex'; // 使用 flex 布局水平排列。
+        buttonRow.style.gap = '6px'; // 按钮之间留出间距。
+        panel.appendChild(buttonRow); // 将按钮容器加入面板。
+
+        const toggleButton = document.createElement('button'); // 创建开始/暂停按钮。
+        toggleButton.id = CONFIG.ui.toggleId; // 设置按钮 id。
+        toggleButton.type = 'button'; // 明确按钮类型，避免表单提交。
+        toggleButton.style.flex = '1'; // 让按钮等宽分布。
+        toggleButton.style.border = 'none'; // 去除默认边框。
+        toggleButton.style.borderRadius = '6px'; // 按钮圆角。
+        toggleButton.style.padding = '6px 8px'; // 设置按钮内边距。
+        toggleButton.style.color = '#ffffff'; // 文字颜色设为白色。
+        toggleButton.style.cursor = 'pointer'; // 鼠标指针变为手型。
+        toggleButton.addEventListener('click', () => { // 点击时切换执行状态。
+            setEnabled(!STATE.enabled, '控制面板'); // 反转状态并记录来源。
+        }); // 点击事件绑定结束。
+        buttonRow.appendChild(toggleButton); // 将按钮加入容器。
+
+        const runOnceButton = document.createElement('button'); // 创建单次执行按钮。
+        runOnceButton.id = CONFIG.ui.runOnceId; // 设置按钮 id。
+        runOnceButton.type = 'button'; // 明确按钮类型。
+        runOnceButton.textContent = '执行一次'; // 设置按钮文本。
+        runOnceButton.style.flex = '1'; // 让按钮等宽分布。
+        runOnceButton.style.border = '1px solid #d0d0d0'; // 使用轻边框区分按钮。
+        runOnceButton.style.borderRadius = '6px'; // 按钮圆角。
+        runOnceButton.style.padding = '6px 8px'; // 设置按钮内边距。
+        runOnceButton.style.background = '#f7f7f7'; // 设置浅灰背景。
+        runOnceButton.style.cursor = 'pointer'; // 鼠标指针变为手型。
+        runOnceButton.addEventListener('click', () => { // 点击时执行单次流程。
+            safeRunAsync('manual-run', async () => { // 使用统一异常处理包装单次执行。
+                await runOnceGuarded('手动触发'); // 手动执行时不依赖自动开关。
+            }); // safeRunAsync 结束。
+        }); // 点击事件绑定结束。
+        buttonRow.appendChild(runOnceButton); // 将按钮加入容器。
+
+        document.body.appendChild(panel); // 将面板添加到页面。
+
+        STATE.ui.panel = panel; // 保存面板引用。
+        STATE.ui.toggleButton = toggleButton; // 保存开关按钮引用。
+        STATE.ui.runOnceButton = runOnceButton; // 保存单次按钮引用。
+        STATE.ui.statusText = statusText; // 保存状态文本引用。
+
+        updateControlPanelStatus(); // 初始化时同步 UI 状态。
+    } // ensureControlPanel 结束。
 
     function normalizeText(text) { // 统一文本格式，便于精确匹配按钮文字。
         return String(text || '').replace(/\s+/g, ''); // 去掉空白并转成字符串。
@@ -262,11 +391,13 @@
         } // 未点击成功分支结束。
     } // runOnce 结束。
 
-    async function mainLoop() { // 主循环控制器，保证单线程执行。
+    async function runOnceGuarded(triggerName) { // 带互斥锁的单次执行入口。
         if (STATE.isBusy) { // 若已有任务在执行。
+            logInfo(`${triggerName}触发被忽略：脚本正忙`); // 输出提示避免重复点击。
             return; // 直接返回避免并发。
         } // 忙碌分支结束。
         if (!isTaskPageReady()) { // 若页面尚不可操作。
+            logInfo(`${triggerName}触发被忽略：页面未就绪`); // 提示当前页面不可操作。
             return; // 直接返回等待下一次轮询。
         } // 页面不可操作分支结束。
         STATE.isBusy = true; // 标记为忙碌，阻止并发。
@@ -275,10 +406,21 @@
             await runOnce(); // 执行一轮自动化流程。
         }); // safeRunAsync 结束。
         STATE.isBusy = false; // 释放忙碌标记。
+    } // runOnceGuarded 结束。
+
+    async function mainLoop() { // 主循环控制器，保证单线程执行。
+        if (!STATE.enabled) { // 若当前处于暂停状态。
+            return; // 直接返回，避免自动执行。
+        } // 暂停分支结束。
+        await runOnceGuarded('自动轮询'); // 自动模式下执行一轮流程。
     } // mainLoop 结束。
 
     function start() { // 启动脚本主入口。
         logInfo('脚本已启动，等待页面渲染'); // 输出启动日志。
+        STATE.enabled = loadEnabledState(); // 读取上次保存的自动执行状态。
+        ensureControlPanel(); // 初始化控制面板，提供开始/暂停按钮。
+        updateControlPanelStatus(); // 同步 UI 状态显示。
+        logInfo(`初始化完成，自动执行${STATE.enabled ? '已开启' : '已暂停'}`); // 输出当前状态。
         setInterval(() => { // 使用定时器定期执行主循环。
             safeRun('tick', () => { // 每次 tick 都使用错误隔离。
                 mainLoop(); // 执行主循环（异步函数内部自行处理）。
